@@ -10,10 +10,12 @@ List of augmenters:
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
-import cv2
+# VIAME: `flip` takes two booleans instead of a signed integer, which says
+# which axis without a table; this file only ever wanted the horizontal one.
+from viame.utilities.imageops import flip as _flip
 import six.moves as sm
 
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from .. import parameters as iap
 
@@ -738,13 +740,13 @@ def _fliplr_cv2(arr):
     if arr.ndim == 3 and arr.shape[-1] > 512:
         # TODO this is quite inefficient right now
         channels = [
-            cv2.flip(_normalize_cv2_input_arr_(arr[..., c]), 1)
+            _flip(_normalize_input_arr_(arr[..., c]), horizontal=True)
             for c
             in sm.xrange(arr.shape[-1])
         ]
         result = np.stack(channels, axis=-1)
     else:
-        # Normalization from imgaug.imgaug._normalize_cv2_input_arr_().
+        # Normalization from imgaug.imgaug._normalize_input_arr_().
         # Moved here for performance reasons. Keep this aligned.
         # TODO recalculate timings, they were computed without this.
         flags = arr.flags
@@ -754,7 +756,7 @@ def _fliplr_cv2(arr):
         if not flags["C_CONTIGUOUS"]:
             arr = np.ascontiguousarray(arr)
 
-        result = cv2.flip(_normalize_cv2_input_arr_(arr), 1)
+        result = _flip(_normalize_input_arr_(arr), horizontal=True)
 
     if result.ndim == 2 and arr.ndim == 3:
         return result[..., np.newaxis]

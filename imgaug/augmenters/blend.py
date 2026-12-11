@@ -23,10 +23,11 @@ from abc import ABCMeta, abstractmethod
 
 import numpy as np
 import six
-import cv2
+# VIAME: `gaussian_blur`'s border rule is a name rather than a flag.
+from viame.image_kernels import gaussian_blur
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from .. import parameters as iap
 from .. import dtypes as iadt
@@ -2722,11 +2723,16 @@ class SomeColorsMaskGen(IBatchwiseMaskGenerator):
             alphas[:ksize_x],
         ])
 
-        alphas = cv2.GaussianBlur(
-            _normalize_cv2_input_arr_(alphas[np.newaxis, :]),
-            ksize=(ksize_x, ksize_y),
-            sigmaX=sigma, sigmaY=sigma,
-            borderType=cv2.BORDER_REPLICATE
+        # This asked for a (ksize_x, 1) kernel -- horizontal only -- and the
+        # kernels take one size for both axes. On a **one row** image with a
+        # replicating border those are the same blur: every vertical tap reads
+        # the same row and the weights sum to one, so the y pass is the
+        # identity. `alphas[np.newaxis, :]` is that one row.
+        alphas = gaussian_blur(
+            _normalize_input_arr_(alphas[np.newaxis, :]),
+            ksize_x,
+            sigma,
+            border="replicate"
         )[0, :]
 
         # revert fake BORDER_WRAP

@@ -15,11 +15,13 @@ from __future__ import print_function, division, absolute_import
 
 import numpy as np
 from scipy import ndimage
-import cv2
+# VIAME: image work goes through VIAME's own kernels.
+from viame.image_kernels import (bilateral_blur, box_blur, gaussian_blur,
+                                 mean_shift_blur, median_blur)
 import six.moves as sm
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from . import convolutional as iaa_convolutional
 from .. import parameters as iap
@@ -246,14 +248,13 @@ def blur_gaussian_(image, sigma, ksize=None, backend="auto", eps=1e-3):
             ksize = ksize + 1 if ksize % 2 == 0 else ksize
 
             if ksize > 0:
-                image_warped = cv2.GaussianBlur(
-                    _normalize_cv2_input_arr_(image),
-                    (ksize, ksize),
-                    sigmaX=sigma,
-                    sigmaY=sigma,
-                    borderType=cv2.BORDER_REFLECT_101)
+                image_warped = gaussian_blur(
+                    _normalize_input_arr_(image),
+                    ksize,
+                    sigma,
+                    border="reflect_101")
 
-                # re-add channel axis removed by cv2 if input was (H, W, 1)
+                # re-add the channel axis if the input was (H, W, 1)
                 image = (
                     image_warped[..., np.newaxis]
                     if image.ndim == 3 and image_warped.ndim == 2
@@ -352,12 +353,16 @@ def blur_mean_shift_(image, spatial_window_radius, color_window_radius):
     spatial_window_radius = max(spatial_window_radius, 0)
     color_window_radius = max(color_window_radius, 0)
 
-    image = _normalize_cv2_input_arr_(image)
-    image = cv2.pyrMeanShiftFiltering(
-        image,
-        sp=spatial_window_radius,
-        sr=color_window_radius,
-        dst=image)
+    # One level. The pyramid form combines a half-size pass with the full one
+    # through a mask, and `mean_shift_blur` does the single-level walk: each
+    # pixel moves to the mean of the neighbours near it in both position and
+    # colour, so a flat region collapses and an edge survives. On a photograph
+    # the two levels differ by 0.6 of a grey level on average and about 50 at
+    # worst; `design/lite-findings.md` 2.75 has the measurement.
+    image = mean_shift_blur(
+        _normalize_input_arr_(image),
+        spatial_window_radius,
+        color_window_radius)
 
     if shape_is_hw:
         image = image[..., 0]
@@ -660,19 +665,20 @@ class AverageBlur(meta.Augmenter):
                     image = image.astype(np.int16, copy=False)
 
                 if image.ndim == 2 or image.shape[-1] <= 512:
-                    image_aug = cv2.blur(
-                        _normalize_cv2_input_arr_(image),
-                        (ksize_h, ksize_w))
-                    # cv2.blur() removes channel axis for single-channel images
+                    # The pair is passed in the order this augmenter has
+                    # always passed it, `ksize_h` first.
+                    image_aug = box_blur(
+                        _normalize_input_arr_(image),
+                        ksize_h, height=ksize_w)
                     if image_aug.ndim == 2:
                         image_aug = image_aug[..., np.newaxis]
                 else:
                     # TODO this is quite inefficient
-                    # handling more than 512 channels in cv2.blur()
+                    # handling more than 512 channels
                     channels = [
-                        cv2.blur(
-                            _normalize_cv2_input_arr_(image[..., c]),
-                            (ksize_h, ksize_w))
+                        box_blur(
+                            _normalize_input_arr_(image[..., c]),
+                            ksize_h, height=ksize_w)
                         for c in sm.xrange(image.shape[-1])
                     ]
                     image_aug = np.stack(channels, axis=-1)
@@ -795,18 +801,16 @@ class MedianBlur(meta.Augmenter):
             if ksize > 1 and not has_zero_sized_axes:
                 ksize = ksize + 1 if ksize % 2 == 0 else ksize
                 if image.ndim == 2 or image.shape[-1] <= 512:
-                    image_aug = cv2.medianBlur(
-                        _normalize_cv2_input_arr_(image), ksize)
-                    # cv2.medianBlur() removes channel axis for single-channel
-                    # images
+                    image_aug = median_blur(
+                        _normalize_input_arr_(image), ksize)
                     if image_aug.ndim == 2:
                         image_aug = image_aug[..., np.newaxis]
                 else:
                     # TODO this is quite inefficient
-                    # handling more than 512 channels in cv2.medainBlur()
+                    # handling more than 512 channels
                     channels = [
-                        cv2.medianBlur(
-                            _normalize_cv2_input_arr_(image[..., c]), ksize)
+                        median_blur(
+                            _normalize_input_arr_(image[..., c]), ksize)
                         for c in sm.xrange(image.shape[-1])
                     ]
                     image_aug = np.stack(channels, axis=-1)
@@ -969,8 +973,8 @@ class BilateralBlur(meta.Augmenter):
         for i, (image, di, sigma_color_i, sigma_space_i) in gen:
             has_zero_sized_axes = (image.size == 0)
             if di != 1 and not has_zero_sized_axes:
-                batch.images[i] = cv2.bilateralFilter(
-                    _normalize_cv2_input_arr_(image),
+                batch.images[i] = bilateral_blur(
+                    _normalize_input_arr_(image),
                     di, sigma_color_i, sigma_space_i)
         return batch
 

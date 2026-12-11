@@ -36,10 +36,12 @@ import re
 import functools
 
 import numpy as np
-import cv2
+# VIAME: `make_border` names its border rule with a string, so the table
+# below maps straight to those names.
+from viame.image_kernels import make_border
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from .. import parameters as iap
 
@@ -452,36 +454,42 @@ def pad(arr, top=0, right=0, bottom=0, left=0, mode="constant", cval=0):
         if has_zero_sized_axis:
             mode = "constant"
 
-        mapping_mode_np_to_cv2 = {
-            "constant": cv2.BORDER_CONSTANT,
-            "edge": cv2.BORDER_REPLICATE,
+        mapping_mode_np_to_border = {
+            "constant": "constant",
+            "edge": "replicate",
             "linear_ramp": None,
             "maximum": None,
             "mean": None,
             "median": None,
             "minimum": None,
-            "reflect": cv2.BORDER_REFLECT_101,
-            "symmetric": cv2.BORDER_REFLECT,
+            "reflect": "reflect_101",
+            "symmetric": "reflect",
+            # `wrap` stays on the numpy path it was already on, although the
+            # kernel has it: routing it here would change this augmenter's
+            # output, which is not what this change is for.
             "wrap": None,
-            cv2.BORDER_CONSTANT: cv2.BORDER_CONSTANT,
-            cv2.BORDER_REPLICATE: cv2.BORDER_REPLICATE,
-            cv2.BORDER_REFLECT_101: cv2.BORDER_REFLECT_101,
-            cv2.BORDER_REFLECT: cv2.BORDER_REFLECT
+            # The integer spellings this augmenter's documented interface
+            # accepts and a saved configuration may hold: 0 constant,
+            # 1 replicate, 2 reflect and 4 reflect_101.
+            0: "constant",
+            1: "replicate",
+            2: "reflect",
+            4: "reflect_101",
         }
-        bad_mode_cv2 = mapping_mode_np_to_cv2.get(mode, None) is None
+        bad_mode_fast = mapping_mode_np_to_border.get(mode, None) is None
 
         # these datatypes all simply generate a "TypeError: src data type = X
         # is not supported" error
-        bad_datatype_cv2 = (
+        bad_datatype_fast = (
             arr.dtype.name
             in ["uint32", "uint64", "int64", "float16", "float128", "bool"]
         )
 
         # OpenCV turns the channel axis for arrays with 0 channels to 512
         # TODO add direct test for this. indirectly tested via Pad
-        bad_shape_cv2 = (arr.ndim == 3 and arr.shape[-1] == 0)
+        bad_shape_fast = (arr.ndim == 3 and arr.shape[-1] == 0)
 
-        if not bad_datatype_cv2 and not bad_mode_cv2 and not bad_shape_cv2:
+        if not bad_datatype_fast and not bad_mode_fast and not bad_shape_fast:
             # convert cval to expected type, as otherwise we get TypeError
             # for np inputs
             kind = arr.dtype.kind
@@ -497,10 +505,10 @@ def pad(arr, top=0, right=0, bottom=0, left=0, mode="constant", cval=0):
                 if arr.ndim == 3 and not is_multi_cval:
                     cval = tuple([cval] * arr.shape[2])
 
-                arr_pad = cv2.copyMakeBorder(
-                    _normalize_cv2_input_arr_(arr),
-                    top=top, bottom=bottom, left=left, right=right,
-                    borderType=mapping_mode_np_to_cv2[mode], value=cval)
+                arr_pad = make_border(
+                    _normalize_input_arr_(arr),
+                    top, bottom, left, right,
+                    cval, mapping_mode_np_to_border[mode])
                 if arr.ndim == 3 and arr_pad.ndim == 2:
                     arr_pad = arr_pad[..., np.newaxis]
             else:
@@ -510,10 +518,10 @@ def pad(arr, top=0, right=0, bottom=0, left=0, mode="constant", cval=0):
                 while channel_start_idx < arr.shape[2]:
                     arr_c = arr[..., channel_start_idx:channel_start_idx+4]
                     cval_c = cval[channel_start_idx:channel_start_idx+4]
-                    arr_pad_c = cv2.copyMakeBorder(
-                        _normalize_cv2_input_arr_(arr_c),
-                        top=top, bottom=bottom, left=left, right=right,
-                        borderType=mapping_mode_np_to_cv2[mode], value=cval_c)
+                    arr_pad_c = make_border(
+                        _normalize_input_arr_(arr_c),
+                        top, bottom, left, right,
+                        cval_c, mapping_mode_np_to_border[mode])
                     arr_pad_c = np.atleast_3d(arr_pad_c)
                     result.append(arr_pad_c)
                     channel_start_idx += 4

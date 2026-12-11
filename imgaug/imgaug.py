@@ -15,7 +15,17 @@ except ImportError:
     from collections import Iterable
 
 import numpy as np
-import cv2
+# VIAME: image work goes through VIAME's own kernels. The interpolation names
+# below are the names `imageops.resize` takes, so a caller's string travels
+# straight through; the integers are kept beside them because this module's
+# documented interface accepts them and a saved configuration may hold one.
+from viame.image_kernels import resize as _resize_kernel
+# `apply_lut` is imported under a private name: this module defines its own
+# `apply_lut` further down, and the plain name would make the call below
+# recurse into it.
+from viame.utilities.imageops import apply_lut as _apply_lut
+from viame.utilities.imageops import resize as _resize
+from viame.image_io.display import show as _show
 import imageio
 import six
 import six.moves as sm
@@ -49,9 +59,24 @@ NP_UINT_TYPES = {np.uint8, np.uint16, np.uint32, np.uint64}
 
 IMSHOW_BACKEND_DEFAULT = "matplotlib"
 
+#: 0, 1, 3 and 2 are this module's long-standing integer spellings of the four
+#: names beside them, in that order.
+INTER_NEAREST = 0
+INTER_LINEAR = 1
+INTER_AREA = 3
+INTER_CUBIC = 2
+
+#: Each accepted spelling, mapped to the name a resize takes.
+_INTERPOLATION_NAMES = {
+    "nearest": "nearest", INTER_NEAREST: "nearest",
+    "linear": "bilinear", INTER_LINEAR: "bilinear",
+    "area": "area", INTER_AREA: "area",
+    "cubic": "bicubic", INTER_CUBIC: "bicubic",
+}
+
 IMRESIZE_VALID_INTERPOLATIONS = [
     "nearest", "linear", "area", "cubic",
-    cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_AREA, cv2.INTER_CUBIC]
+    INTER_NEAREST, INTER_LINEAR, INTER_AREA, INTER_CUBIC]
 
 
 ###############################################################################
@@ -1484,22 +1509,16 @@ def imresize_many_images(images, sizes=None, interpolation=None):
         )
     )
     if inter is None:
-        if height_target > height_image or width_target > width_image:
-            inter = cv2.INTER_AREA
-        else:
-            inter = cv2.INTER_LINEAR
-    elif inter in ["nearest", cv2.INTER_NEAREST]:
-        inter = cv2.INTER_NEAREST
-    elif inter in ["linear", cv2.INTER_LINEAR]:
-        inter = cv2.INTER_LINEAR
-    elif inter in ["area", cv2.INTER_AREA]:
-        inter = cv2.INTER_AREA
-    else:  # if ip in ["cubic", cv2.INTER_CUBIC]:
-        inter = cv2.INTER_CUBIC
+        # Shrinking averages the footprint and growing interpolates, which is
+        # the choice this made before and the right one either way.
+        inter = "area" if (height_target > height_image
+                           or width_target > width_image) else "bilinear"
+    else:
+        inter = _INTERPOLATION_NAMES[inter]
 
     # TODO find more beautiful way to avoid circular imports
     from . import dtypes as iadt
-    if inter == cv2.INTER_NEAREST:
+    if inter == "nearest":
         iadt.gate_dtypes(
             images,
             allowed=["bool",
@@ -1532,22 +1551,21 @@ def imresize_many_images(images, sizes=None, interpolation=None):
 
         if input_dtype_name == "bool":
             image = image.astype(np.uint8) * 255
-        elif input_dtype_name == "int8" and inter != cv2.INTER_NEAREST:
+        elif input_dtype_name == "int8" and inter != "nearest":
             image = image.astype(np.int16)
         elif input_dtype_name == "float16":
             image = image.astype(np.float32)
 
         if nb_channels is not None and nb_channels > 512:
             channels = [
-                cv2.resize(image[..., c], (width_target, height_target),
-                           interpolation=inter) for c in sm.xrange(nb_channels)]
+                _resize(image[..., c], width_target, height_target, inter)
+                for c in sm.xrange(nb_channels)]
             result_img = np.stack(channels, axis=-1)
         else:
-            result_img = cv2.resize(
-                image, (width_target, height_target), interpolation=inter)
+            result_img = _resize(image, width_target, height_target, inter)
 
         assert result_img.dtype.name == image.dtype.name, (
-            "Expected cv2.resize() to keep the input dtype '%s', but got "
+            "Expected the resize to keep the input dtype '%s', but got "
             "'%s'. This is an internal error. Please report." % (
                 image.dtype.name, result_img.dtype.name
             )
@@ -1561,7 +1579,7 @@ def imresize_many_images(images, sizes=None, interpolation=None):
 
         if input_dtype_name == "bool":
             result_img = result_img > 127
-        elif input_dtype_name == "int8" and inter != cv2.INTER_NEAREST:
+        elif input_dtype_name == "int8" and inter != "nearest":
             # TODO somehow better avoid circular imports here
             from . import dtypes as iadt
             result_img = iadt.restore_dtypes_(result_img, np.int8)
@@ -2101,11 +2119,11 @@ def imshow(image, backend=IMSHOW_BACKEND_DEFAULT):
         if image.ndim == 3 and image.shape[2] in [3, 4]:
             image_bgr = image[..., 0:3][..., ::-1]
 
+        # The window takes RGB and returns when a key is pressed or it is
+        # closed, so the name-create-show-wait-destroy sequence is one call.
         win_name = "imgaug-default-window"
-        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
-        cv2.imshow(win_name, image_bgr)
-        cv2.waitKey(0)
-        cv2.destroyWindow(win_name)
+        _show(image_bgr if image_bgr.ndim == 2 else image_bgr[..., ::-1],
+              win_name, 0)
     else:
         # import only when necessary (faster startup; optional dependency;
         # less fragile -- see issue #225)
@@ -2145,7 +2163,7 @@ def do_assert(condition, message="Assertion failed."):
 
 
 # Added in 0.4.0.
-def _normalize_cv2_input_arr_(arr):
+def _normalize_input_arr_(arr):
     flags = arr.flags
     if not flags["OWNDATA"]:
         arr = np.copy(arr)
@@ -2231,7 +2249,7 @@ def apply_lut_(image, table):
     if 0 in image_shape_orig:
         return image
 
-    image = _normalize_cv2_input_arr_(image)
+    image = _normalize_input_arr_(image)
 
     # [(256,), (256,), ...] => (256, C)
     if isinstance(table, list):
@@ -2270,7 +2288,7 @@ def apply_lut_(image, table):
     assert table.dtype.name == "uint8", (
         "Expected uint8 table, got dtype %s." % (table.dtype.name,))
 
-    image = cv2.LUT(image, table, dst=image)
+    image = _apply_lut(image, table)
     return image
 
 

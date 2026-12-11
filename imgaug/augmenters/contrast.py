@@ -18,10 +18,12 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 import six.moves as sm
 import skimage.exposure as ski_exposure
-import cv2
+# VIAME: `clahe` takes its clip limit and tile counts as arguments rather
+# than through an object, and `equalize` is the plain histogram equalisation.
+from viame.image_kernels import clahe as _clahe, equalize as _equalize
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from . import color as color_lib
 from .. import parameters as iap
@@ -1062,12 +1064,11 @@ class AllChannelsCLAHE(meta.Augmenter):
             image_warped = []
             for c in sm.xrange(nb_channels):
                 if tgs_px_w_i[c_param] > 1 or tgs_px_h_i[c_param] > 1:
-                    clahe = cv2.createCLAHE(
-                        clipLimit=clip_limit_i[c_param],
-                        tileGridSize=(tgs_px_w_i[c_param], tgs_px_h_i[c_param])
-                    )
-                    channel_warped = clahe.apply(
-                        _normalize_cv2_input_arr_(image[..., c])
+                    channel_warped = _clahe(
+                        _normalize_input_arr_(image[..., c]),
+                        float(clip_limit_i[c_param]),
+                        int(tgs_px_w_i[c_param]),
+                        int(tgs_px_h_i[c_param])
                     )
                     image_warped.append(channel_warped)
                 else:
@@ -1411,7 +1412,7 @@ class AllChannelsHistogramEqualization(meta.Augmenter):
                 continue
 
             image_warped = [
-                cv2.equalizeHist(_normalize_cv2_input_arr_(image[..., c]))
+                _equalize(_normalize_input_arr_(image[..., c]))
                 for c in sm.xrange(image.shape[2])]
             image_warped = np.array(image_warped, dtype=image_warped[0].dtype)
             image_warped = image_warped.transpose((1, 2, 0))

@@ -9,7 +9,8 @@ import random
 import platform
 
 import numpy as np
-import cv2
+# VIAME: The kernels have the worker budget this was turning down.
+from viame.image_kernels import set_kernel_thread_count
 
 import imgaug.imgaug as ia
 import imgaug.random as iarandom
@@ -472,7 +473,10 @@ def _Pool_initialize_worker(augseq, seed_start):
     # of gaussian blur on at least MacOSX.
     # It is also in most cases probably not sensible to use multiple
     # threads while already running augmentation in multiple processes.
-    cv2.setNumThreads(0)
+    # 0 meant "run on the calling thread" and the kernels spell that 1. It is
+    # a ceiling on VIAME_NUM_THREADS rather than a request, so it can only turn
+    # the budget down -- which is all this wanted.
+    set_kernel_thread_count(1)
 
     if seed_start is None:
         # pylint falsely thinks in older versions that

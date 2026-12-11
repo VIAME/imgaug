@@ -6,7 +6,9 @@ import copy as copylib
 import numpy as np
 import skimage.draw
 import skimage.measure
-import cv2
+# VIAME: `dilate` takes the structuring element as a name and a size
+# rather than as an array of ones.
+from viame.image_kernels import dilate as _dilate
 
 from .. import imgaug as ia
 from .base import IAugmentable
@@ -1036,8 +1038,8 @@ class LineString(object):
                 heatmap[rr, cc] = val * alpha
 
         if size > 1:
-            kernel = np.ones((size, size), dtype=np.uint8)
-            heatmap = cv2.dilate(heatmap, kernel)
+            heatmap = _dilate(np.ascontiguousarray(heatmap), "rect", size,
+                              size)
 
         if image_was_empty:
             image_blend = image + heatmap * color

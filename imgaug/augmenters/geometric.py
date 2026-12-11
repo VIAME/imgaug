@@ -27,11 +27,94 @@ import functools
 import numpy as np
 from scipy import ndimage
 from skimage import transform as tf
-import cv2
+# VIAME: geometry goes through VIAME's own kernels and `viame.utilities`. The
+# integer spellings below are this module's own public vocabulary -- they are
+# the default values of `order=` and `mode=` in several signatures and the
+# members of the `available_*` assertion lists -- so they stay, and the two
+# name tables translate them for the kernels, which take a string.
+from viame.image_kernels import remap, warp_affine, warp_perspective, warp_polar
+from viame.utilities import geometry
+
+INTER_NEAREST = 0
+INTER_LINEAR = 1
+INTER_CUBIC = 2
+INTER_LANCZOS4 = 4
+
+BORDER_CONSTANT = 0
+BORDER_REPLICATE = 1
+BORDER_REFLECT = 2
+BORDER_WRAP = 3
+BORDER_REFLECT_101 = 4
+
+#: Added to a flags word to say that a transform already maps the destination
+#: back to the source, and to say that pixels outside the source are filled.
+WARP_INVERSE_MAP = 16
+WARP_FILL_OUTLIERS = 8
+
+WARP_POLAR_LINEAR = 0
+WARP_POLAR_LOG = 256
+
+def _border_constant(arr, cval):
+    """A border colour with exactly one value per plane of `arr`.
+
+    The warps want one constant for each plane. A caller here may hand over a
+    triple for a single-plane array, or one number for a colour one, and the
+    old behaviour for each is kept: extra components are dropped, and a bare
+    number fills the first plane and leaves the rest at zero.
+    """
+    planes = 1 if arr.ndim == 2 else arr.shape[-1]
+
+    if np.isscalar(cval):
+        if planes == 1:
+            return float(cval)
+        return [float(cval)] + [0.0] * (planes - 1)
+
+    values = [float(v) for v in np.asarray(cval).reshape(-1)]
+    values = (values + [0.0] * planes)[:planes]
+
+    return values[0] if planes == 1 else values
+
+
+def _warp_polar(arr, dest_size, centre_xy, max_radius, flags):
+    """A polar warp, forward or inverse, from a flags word.
+
+    The flags word is this module's own: an interpolation order, optionally
+    plus `WARP_INVERSE_MAP`. A destination size of zero means "the size the
+    radius implies", which the kernel derives.
+    """
+    inverse = bool(int(flags) & WARP_INVERSE_MAP)
+    order = int(flags) & ~(WARP_INVERSE_MAP | WARP_FILL_OUTLIERS
+                           | WARP_POLAR_LOG)
+
+    return warp_polar(
+        arr,
+        int(dest_size[0]),
+        int(dest_size[1]),
+        float(centre_xy[0]),
+        float(centre_xy[1]),
+        float(max_radius),
+        interpolation=_ORDER_NAMES[order],
+        inverse=inverse)
+
+
+_ORDER_NAMES = {
+    INTER_NEAREST: "nearest",
+    INTER_LINEAR: "bilinear",
+    INTER_CUBIC: "bicubic",
+    INTER_LANCZOS4: "lanczos",
+}
+
+_BORDER_NAMES = {
+    BORDER_CONSTANT: "constant",
+    BORDER_REPLICATE: "replicate",
+    BORDER_REFLECT: "reflect",
+    BORDER_WRAP: "wrap",
+    BORDER_REFLECT_101: "reflect_101",
+}
 import six.moves as sm
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from imgaug.augmentables.polys import _ConcavePolygonRecoverer
 from . import meta
 from . import blur as blur_lib
@@ -49,32 +132,32 @@ _VALID_DTYPES_CV2_ORDER_NOT_0 = {"uint8", "uint16", "int8", "int16",
                                  "bool"}
 
 # skimage | cv2
-# 0       | cv2.INTER_NEAREST
-# 1       | cv2.INTER_LINEAR
+# 0       | INTER_NEAREST
+# 1       | INTER_LINEAR
 # 2       | -
-# 3       | cv2.INTER_CUBIC
+# 3       | INTER_CUBIC
 # 4       | -
 _AFFINE_INTERPOLATION_ORDER_SKIMAGE_TO_CV2 = {
-    0: cv2.INTER_NEAREST,
-    1: cv2.INTER_LINEAR,
-    2: cv2.INTER_CUBIC,
-    3: cv2.INTER_CUBIC,
-    4: cv2.INTER_CUBIC
+    0: INTER_NEAREST,
+    1: INTER_LINEAR,
+    2: INTER_CUBIC,
+    3: INTER_CUBIC,
+    4: INTER_CUBIC
 }
 
 # constant, edge, symmetric, reflect, wrap
 # skimage   | cv2
-# constant  | cv2.BORDER_CONSTANT
-# edge      | cv2.BORDER_REPLICATE
-# symmetric | cv2.BORDER_REFLECT
-# reflect   | cv2.BORDER_REFLECT_101
-# wrap      | cv2.BORDER_WRAP
+# constant  | BORDER_CONSTANT
+# edge      | BORDER_REPLICATE
+# symmetric | BORDER_REFLECT
+# reflect   | BORDER_REFLECT_101
+# wrap      | BORDER_WRAP
 _AFFINE_MODE_SKIMAGE_TO_CV2 = {
-    "constant": cv2.BORDER_CONSTANT,
-    "edge": cv2.BORDER_REPLICATE,
-    "symmetric": cv2.BORDER_REFLECT,
-    "reflect": cv2.BORDER_REFLECT_101,
-    "wrap": cv2.BORDER_WRAP
+    "constant": BORDER_CONSTANT,
+    "edge": BORDER_REPLICATE,
+    "symmetric": BORDER_REFLECT,
+    "reflect": BORDER_REFLECT_101,
+    "wrap": BORDER_WRAP
 }
 
 
@@ -284,29 +367,31 @@ def _warp_affine_arr_cv2(arr, matrix, cval, mode, order, output_shape):
         # TODO this block can also be when order==0 for any nb_channels,
         #      but was deactivated for now, because cval would always
         #      contain 3 values and not nb_channels values
-        image_warped = cv2.warpAffine(
-            _normalize_cv2_input_arr_(arr),
+        image_warped = warp_affine(
+            _normalize_input_arr_(arr),
             matrix.params[:2],
-            dsize=dsize,
-            flags=order,
-            borderMode=mode,
-            borderValue=cval
+            dsize[0],
+            dsize[1],
+            interpolation=_ORDER_NAMES[order],
+            border=_BORDER_NAMES[mode],
+            constant=_border_constant(arr, cval)
         )
 
-        # cv2 warp drops last axis if shape is (H, W, 1)
+        # the warp drops the last axis if the shape was (H, W, 1)
         if image_warped.ndim == 2:
             image_warped = image_warped[..., np.newaxis]
     else:
         # warp each channel on its own, re-add channel axis, then stack
         # the result from a list of [H, W, 1] to (H, W, C).
         image_warped = [
-            cv2.warpAffine(
-                _normalize_cv2_input_arr_(arr[:, :, c]),
+            warp_affine(
+                _normalize_input_arr_(arr[:, :, c]),
                 matrix.params[:2],
-                dsize=dsize,
-                flags=order,
-                borderMode=mode,
-                borderValue=tuple([cval[0]])
+                dsize[0],
+                dsize[1],
+                interpolation=_ORDER_NAMES[order],
+                border=_BORDER_NAMES[mode],
+                constant=float(cval[0])
             )
             for c in sm.xrange(nb_channels)]
         image_warped = np.stack(image_warped, axis=-1)
@@ -2257,8 +2342,8 @@ class AffineCv2(meta.Augmenter):
             * If an iterable of ``int``/``str``, then for each image a random
               value will be sampled from that iterable (i.e. list of allowed
               order values).
-            * If ``imgaug.ALL``, then equivalant to list ``[cv2.INTER_NEAREST,
-              cv2.INTER_LINEAR, cv2.INTER_CUBIC, cv2.INTER_LANCZOS4]``.
+            * If ``imgaug.ALL``, then equivalant to list ``[INTER_NEAREST,
+              INTER_LINEAR, INTER_CUBIC, INTER_LANCZOS4]``.
             * If ``StochasticParameter``, then that parameter is queried per
               image to sample the order value to use.
 
@@ -2398,8 +2483,8 @@ class AffineCv2(meta.Augmenter):
     """
 
     def __init__(self, scale=1.0, translate_percent=None, translate_px=None,
-                 rotate=0.0, shear=0.0, order=cv2.INTER_LINEAR, cval=0,
-                 mode=cv2.BORDER_CONSTANT,
+                 rotate=0.0, shear=0.0, order=INTER_LINEAR, cval=0,
+                 mode=BORDER_CONSTANT,
                  seed=None, name=None,
                  random_state="deprecated", deterministic="deprecated"):
         super(AffineCv2, self).__init__(
@@ -2413,8 +2498,8 @@ class AffineCv2(meta.Augmenter):
             "Use imgaug.augmenters.geometric.Affine(..., backend='cv2') "
             "instead.", stacklevel=4)
 
-        available_orders = [cv2.INTER_NEAREST, cv2.INTER_LINEAR,
-                            cv2.INTER_CUBIC, cv2.INTER_LANCZOS4]
+        available_orders = [INTER_NEAREST, INTER_LINEAR,
+                            INTER_CUBIC, INTER_LANCZOS4]
         available_orders_str = ["nearest", "linear", "cubic", "lanczos4"]
 
         if order == ia.ALL:
@@ -2457,9 +2542,9 @@ class AffineCv2(meta.Augmenter):
                 cval, "cval", value_range=(0, 255), tuple_to_uniform=True,
                 list_to_choice=True, allow_floats=True)
 
-        available_modes = [cv2.BORDER_REPLICATE, cv2.BORDER_REFLECT,
-                           cv2.BORDER_REFLECT_101, cv2.BORDER_WRAP,
-                           cv2.BORDER_CONSTANT]
+        available_modes = [BORDER_REPLICATE, BORDER_REFLECT,
+                           BORDER_REFLECT_101, BORDER_WRAP,
+                           BORDER_CONSTANT]
         available_modes_str = ["replicate", "reflect", "reflect_101",
                                "wrap", "constant"]
         if mode == ia.ALL:
@@ -2589,17 +2674,17 @@ class AffineCv2(meta.Augmenter):
                                    order_samples):
         # TODO change these to class attributes
         order_str_to_int = {
-            "nearest": cv2.INTER_NEAREST,
-            "linear": cv2.INTER_LINEAR,
-            "cubic": cv2.INTER_CUBIC,
-            "lanczos4": cv2.INTER_LANCZOS4
+            "nearest": INTER_NEAREST,
+            "linear": INTER_LINEAR,
+            "cubic": INTER_CUBIC,
+            "lanczos4": INTER_LANCZOS4
         }
         mode_str_to_int = {
-            "replicate": cv2.BORDER_REPLICATE,
-            "reflect": cv2.BORDER_REFLECT,
-            "reflect_101": cv2.BORDER_REFLECT_101,
-            "wrap": cv2.BORDER_WRAP,
-            "constant": cv2.BORDER_CONSTANT
+            "replicate": BORDER_REPLICATE,
+            "reflect": BORDER_REFLECT,
+            "reflect_101": BORDER_REFLECT_101,
+            "wrap": BORDER_WRAP,
+            "constant": BORDER_CONSTANT
         }
 
         nb_images = len(images)
@@ -2655,16 +2740,18 @@ class AffineCv2(meta.Augmenter):
                           + matrix_transforms
                           + matrix_to_center)
 
-                image_warped = cv2.warpAffine(
-                    _normalize_cv2_input_arr_(images[i]),
+                image_warped = warp_affine(
+                    _normalize_input_arr_(images[i]),
                     matrix.params[:2],
-                    dsize=(width, height),
-                    flags=order,
-                    borderMode=mode,
-                    borderValue=tuple([int(v) for v in cval])
+                    width,
+                    height,
+                    interpolation=_ORDER_NAMES[order],
+                    border=_BORDER_NAMES[mode],
+                    constant=_border_constant(images[i],
+                                              [int(v) for v in cval])
                 )
 
-                # cv2 warp drops last axis if shape is (H, W, 1)
+                # the warp drops the last axis if the shape was (H, W, 1)
                 if image_warped.ndim == 2:
                     image_warped = image_warped[..., np.newaxis]
 
@@ -3540,8 +3627,8 @@ class PerspectiveTransform(meta.Augmenter):
     """
 
     _BORDER_MODE_STR_TO_INT = {
-        "replicate": cv2.BORDER_REPLICATE,
-        "constant": cv2.BORDER_CONSTANT
+        "replicate": BORDER_REPLICATE,
+        "constant": BORDER_CONSTANT
     }
 
     def __init__(self, scale=(0.0, 0.06), cval=0, mode="constant",
@@ -3578,10 +3665,10 @@ class PerspectiveTransform(meta.Augmenter):
         # Stochastic parameters are currently *not* supported.
         # If set to None, the same values as for images will be used.
         # That is really not recommended for the cval parameter.
-        self._order_heatmaps = cv2.INTER_LINEAR
-        self._order_segmentation_maps = cv2.INTER_NEAREST
-        self._mode_heatmaps = cv2.BORDER_CONSTANT
-        self._mode_segmentation_maps = cv2.BORDER_CONSTANT
+        self._order_heatmaps = INTER_LINEAR
+        self._order_segmentation_maps = INTER_NEAREST
+        self._mode_heatmaps = BORDER_CONSTANT
+        self._mode_segmentation_maps = BORDER_CONSTANT
         self._cval_heatmaps = 0
         self._cval_segmentation_maps = 0
 
@@ -3589,7 +3676,7 @@ class PerspectiveTransform(meta.Augmenter):
     #      currently used for Affine and PiecewiseAffine
     @classmethod
     def _handle_mode_arg(cls, mode):
-        available_modes = [cv2.BORDER_REPLICATE, cv2.BORDER_CONSTANT]
+        available_modes = [BORDER_REPLICATE, BORDER_CONSTANT]
         available_modes_str = ["replicate", "constant"]
         if mode == ia.ALL:
             return iap.Choice(available_modes)
@@ -3714,26 +3801,27 @@ class PerspectiveTransform(meta.Augmenter):
             if has_zero_sized_axis:
                 warped = image
             elif nb_channels <= 4:
-                warped = cv2.warpPerspective(
-                    _normalize_cv2_input_arr_(image),
+                warped = warp_perspective(
+                    _normalize_input_arr_(image),
                     matrix,
-                    (max_width, max_height),
-                    borderValue=cval,
-                    borderMode=mode)
+                    max_width,
+                    max_height,
+                    border=_BORDER_NAMES[mode],
+                    constant=_border_constant(image, cval))
                 if warped.ndim == 2 and images[i].ndim == 3:
                     warped = np.expand_dims(warped, 2)
             else:
-                # warp each channel on its own
-                # note that cv2 removes the channel axis in case of (H,W,1)
-                # inputs
+                # warp each channel on its own; the warp removes the channel
+                # axis for an (H, W, 1) input
                 warped = [
-                    cv2.warpPerspective(
-                        _normalize_cv2_input_arr_(image[..., c]),
+                    warp_perspective(
+                        _normalize_input_arr_(image[..., c]),
                         matrix,
-                        (max_width, max_height),
-                        borderValue=cval[min(c, len(cval)-1)],
-                        borderMode=mode,
-                        flags=cv2.INTER_LINEAR
+                        max_width,
+                        max_height,
+                        border=_BORDER_NAMES[mode],
+                        constant=float(cval[min(c, len(cval)-1)]),
+                        interpolation="bilinear"
                     )
                     for c in sm.xrange(nb_channels)
                 ]
@@ -3789,13 +3877,14 @@ class PerspectiveTransform(meta.Augmenter):
             if not image_has_zero_sized_axis:
                 if not map_has_zero_sized_axis:
                     warped = [
-                        cv2.warpPerspective(
-                            _normalize_cv2_input_arr_(arr[..., c]),
+                        warp_perspective(
+                            _normalize_input_arr_(arr[..., c]),
                             matrix,
-                            (max_width, max_height),
-                            borderValue=cval_i,
-                            borderMode=mode_i,
-                            flags=flags
+                            max_width,
+                            max_height,
+                            border=_BORDER_NAMES[mode_i],
+                            constant=float(cval_i),
+                            interpolation=_ORDER_NAMES[flags]
                         )
                         for c in sm.xrange(nb_channels)
                     ]
@@ -3834,8 +3923,8 @@ class PerspectiveTransform(meta.Augmenter):
                 kpsoi.shape = shape_new
                 if not kpsoi.empty:
                     kps_arr = kpsoi.to_xy_array()
-                    warped = cv2.perspectiveTransform(
-                        np.array([kps_arr], dtype=np.float32), matrix)
+                    warped = geometry.apply_homography(
+                        matrix, kps_arr.astype(np.float64))[np.newaxis]
                     warped = warped[0]
                     for kp, coords in zip(kpsoi.keypoints, warped):
                         kp.x = coords[0]
@@ -3949,7 +4038,7 @@ class PerspectiveTransform(meta.Augmenter):
             ], dtype=np.float32)
 
             # compute the perspective transform matrix and then apply it
-            m = cv2.getPerspectiveTransform(points_i, dst)
+            m = geometry.four_point_homography(points_i, dst)
 
             if self.fit_output:
                 m, max_width, max_height = self._expand_transform(m, (h, w))
@@ -3998,7 +4087,7 @@ class PerspectiveTransform(meta.Augmenter):
             [width, 0],
             [width, height],
             [0, height]], dtype=np.float32)
-        dst = cv2.perspectiveTransform(np.array([rect]), matrix)[0]
+        dst = geometry.apply_homography(matrix, np.asarray(rect, dtype=np.float64))
 
         # get min x, y over transformed 4 points
         # then modify target points by subtracting these minima
@@ -4006,7 +4095,7 @@ class PerspectiveTransform(meta.Augmenter):
         dst -= dst.min(axis=0, keepdims=True)
         dst = np.around(dst, decimals=0)
 
-        matrix_expanded = cv2.getPerspectiveTransform(rect, dst)
+        matrix_expanded = geometry.four_point_homography(rect, dst)
         max_width, max_height = dst.max(axis=0)
         return matrix_expanded, int(max_width), int(max_height)
 
@@ -4216,19 +4305,19 @@ class ElasticTransformation(meta.Augmenter):
     KEYPOINT_AUG_SIGMA_THRESH = 1.0
 
     _MAPPING_MODE_SCIPY_CV2 = {
-        "constant": cv2.BORDER_CONSTANT,
-        "nearest": cv2.BORDER_REPLICATE,
-        "reflect": cv2.BORDER_REFLECT_101,
-        "wrap": cv2.BORDER_WRAP
+        "constant": BORDER_CONSTANT,
+        "nearest": BORDER_REPLICATE,
+        "reflect": BORDER_REFLECT_101,
+        "wrap": BORDER_WRAP
     }
 
     _MAPPING_ORDER_SCIPY_CV2 = {
-        0: cv2.INTER_NEAREST,
-        1: cv2.INTER_LINEAR,
-        2: cv2.INTER_CUBIC,
-        3: cv2.INTER_CUBIC,
-        4: cv2.INTER_CUBIC,
-        5: cv2.INTER_CUBIC
+        0: INTER_NEAREST,
+        1: INTER_LINEAR,
+        2: INTER_CUBIC,
+        3: INTER_CUBIC,
+        4: INTER_CUBIC,
+        5: INTER_CUBIC
     }
 
     def __init__(self, alpha=(0.0, 40.0), sigma=(4.0, 8.0), order=3, cval=0,
@@ -4760,16 +4849,18 @@ class ElasticTransformation(meta.Augmenter):
             border_mode = cls._MAPPING_MODE_SCIPY_CV2[mode]
             interpolation = cls._MAPPING_ORDER_SCIPY_CV2[order]
 
-            is_nearest_neighbour = (interpolation == cv2.INTER_NEAREST)
-            map1, map2 = cv2.convertMaps(
-                x_shifted, y_shifted, cv2.CV_16SC2,
-                nninterpolation=is_nearest_neighbour)
+            # The maps stay in float. Packing them into a fixed point pair
+            # first -- which is what this did -- quantises a source coordinate
+            # to a thirty-second of a pixel before interpolating, and sampling
+            # at full precision is both simpler and closer to the intent.
+            map1 = np.ascontiguousarray(x_shifted, dtype=np.float32)
+            map2 = np.ascontiguousarray(y_shifted, dtype=np.float32)
             # remap only supports up to 4 channels
             if nb_channels <= 4:
-                result = cv2.remap(
-                    _normalize_cv2_input_arr_(image),
-                    map1, map2, interpolation=interpolation,
-                    borderMode=border_mode, borderValue=(cval, cval, cval))
+                result = remap(
+                    _normalize_input_arr_(image),
+                    map1, map2, interpolation=_ORDER_NAMES[interpolation],
+                    border=_BORDER_NAMES[border_mode], constant=float(cval))
                 if image.ndim == 3 and result.ndim == 2:
                     result = result[..., np.newaxis]
             else:
@@ -4777,10 +4868,11 @@ class ElasticTransformation(meta.Augmenter):
                 result = []
                 while current_chan_idx < nb_channels:
                     channels = image[..., current_chan_idx:current_chan_idx+4]
-                    result_c = cv2.remap(
-                        _normalize_cv2_input_arr_(channels),
-                        map1, map2, interpolation=interpolation,
-                        borderMode=border_mode, borderValue=(cval, cval, cval))
+                    result_c = remap(
+                        _normalize_input_arr_(channels),
+                        map1, map2, interpolation=_ORDER_NAMES[interpolation],
+                        border=_BORDER_NAMES[border_mode],
+                        constant=float(cval))
                     if result_c.ndim == 2:
                         result_c = result_c[..., np.newaxis]
                     result.append(result_c)
@@ -5360,9 +5452,9 @@ class WithPolarWarping(meta.Augmenter):
         if arrays is None:
             return None, None
 
-        flags = cv2.WARP_FILL_OUTLIERS + cv2.WARP_POLAR_LINEAR
+        flags = WARP_FILL_OUTLIERS + WARP_POLAR_LINEAR
         if interpolation_nearest:
-            flags += cv2.INTER_NEAREST
+            flags += INTER_NEAREST
 
         arrays_warped = []
         shapes_orig = []
@@ -5392,14 +5484,14 @@ class WithPolarWarping(meta.Augmenter):
 
             if arr.ndim == 3 and arr.shape[-1] > 512:
                 arr_warped = np.stack(
-                    [cv2.warpPolar(_normalize_cv2_input_arr_(arr[..., c_idx]),
-                                   dest_size, center_xy, max_radius, flags)
+                    [_warp_polar(_normalize_input_arr_(arr[..., c_idx]),
+                                 dest_size, center_xy, max_radius, flags)
                      for c_idx in np.arange(arr.shape[-1])],
                     axis=-1)
             else:
-                arr_warped = cv2.warpPolar(_normalize_cv2_input_arr_(arr),
-                                           dest_size, center_xy, max_radius,
-                                           flags)
+                arr_warped = _warp_polar(_normalize_input_arr_(arr),
+                                         dest_size, center_xy, max_radius,
+                                         flags)
                 if arr_warped.ndim == 2 and arr.ndim == 3:
                     arr_warped = arr_warped[:, :, np.newaxis]
 
@@ -5420,10 +5512,10 @@ class WithPolarWarping(meta.Augmenter):
         if arrays_warped is None:
             return None
 
-        flags = (cv2.WARP_FILL_OUTLIERS + cv2.WARP_POLAR_LINEAR
-                 + cv2.WARP_INVERSE_MAP)
+        flags = (WARP_FILL_OUTLIERS + WARP_POLAR_LINEAR
+                 + WARP_INVERSE_MAP)
         if interpolation_nearest:
-            flags += cv2.INTER_NEAREST
+            flags += INTER_NEAREST
 
         # TODO this does per iteration almost the same as _warp_arrays()
         #      make DRY
@@ -5455,14 +5547,14 @@ class WithPolarWarping(meta.Augmenter):
 
             if arr_warped.ndim == 3 and arr_warped.shape[-1] > 512:
                 arr_inv = np.stack(
-                    [cv2.warpPolar(
-                        _normalize_cv2_input_arr_(arr_warped[..., c_idx]),
+                    [_warp_polar(
+                        _normalize_input_arr_(arr_warped[..., c_idx]),
                         dest_size, center_xy, max_radius, flags)
                      for c_idx in np.arange(arr_warped.shape[-1])],
                     axis=-1)
             else:
-                arr_inv = cv2.warpPolar(
-                    _normalize_cv2_input_arr_(arr_warped),
+                arr_inv = _warp_polar(
+                    _normalize_input_arr_(arr_warped),
                     dest_size, center_xy, max_radius, flags)
                 if arr_inv.ndim == 2 and arr_warped.ndim == 3:
                     arr_inv = arr_inv[:, :, np.newaxis]
@@ -5539,7 +5631,7 @@ class WithPolarWarping(meta.Augmenter):
 
         image_shapes_warped = cls._warp_shape_tuples(image_shapes)
 
-        flags = cv2.WARP_POLAR_LINEAR
+        flags = WARP_POLAR_LINEAR
 
         coords_warped = []
         for coords_i, shape, shape_warped in zip(coords, image_shapes,
@@ -5567,7 +5659,7 @@ class WithPolarWarping(meta.Augmenter):
         if coords_warped is None:
             return None
 
-        flags = cv2.WARP_POLAR_LINEAR + cv2.WARP_INVERSE_MAP
+        flags = WARP_POLAR_LINEAR + WARP_INVERSE_MAP
         coords_inv = []
         gen = enumerate(zip(coords_warped, image_shapes_orig))
         for i, (coords_i_warped, shape_orig) in gen:
@@ -5673,12 +5765,12 @@ class WithPolarWarping(meta.Augmenter):
         center_x = center[0]
         center_y = center[1]
 
-        if np.logical_and(flags, cv2.WARP_INVERSE_MAP):
+        if np.logical_and(flags, WARP_INVERSE_MAP):
             rho = src[:, 0]
             phi = src[:, 1]
             Kangle = dsize_height / (2*np.pi)
             angleRad = phi / Kangle
-            if np.bitwise_and(flags, cv2.WARP_POLAR_LOG):
+            if np.bitwise_and(flags, WARP_POLAR_LOG):
                 Klog = dsize_width / np.log(maxRadius)
                 magnitude = np.exp(rho / Klog)
             else:
@@ -5699,7 +5791,11 @@ class WithPolarWarping(meta.Augmenter):
             Klin = dsize_width / maxRadius
 
             I_x, I_y = (x - center_x, y - center_y)
-            magnitude_I, angle_I = cv2.cartToPolar(I_x, I_y)
+            # The same angle the polar warp built its map with, so a point
+            # lands where the pixel under it went.
+            magnitude_I, angle_I = geometry.cartesian_to_polar(I_x, I_y)
+            magnitude_I = magnitude_I.reshape(-1, 1)
+            angle_I = angle_I.reshape(-1, 1)
             phi = Kangle * angle_I
             # TODO add semilog support here
             rho = Klin * magnitude_I

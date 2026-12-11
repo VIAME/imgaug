@@ -30,12 +30,17 @@ from __future__ import print_function, division, absolute_import
 from abc import ABCMeta, abstractmethod
 
 import numpy as np
-import cv2
+# VIAME: colour work goes through VIAME's own kernels. `convert_colour` takes
+# the two space **names**, which is how this module already asks the question --
+# `CSPACE_*` are strings -- so the table of integer codes below collapsed to the
+# set of pairs that have a direct route.
+from viame.utilities.clustering import kmeans as _kmeans
+from viame.utilities.imageops import convert_colour
 import six
 import six.moves as sm
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from . import blend
 from . import arithmetic
@@ -62,68 +67,28 @@ CSPACE_ALL = {CSPACE_RGB, CSPACE_BGR, CSPACE_GRAY, CSPACE_YCrCb,
 # pylint: enable=invalid-name
 
 
-def _get_opencv_attr(attr_names):
-    for attr_name in attr_names:
-        if hasattr(cv2, attr_name):
-            return getattr(cv2, attr_name)
-    ia.warn("Could not find any of the following attributes in cv2: %s. "
-            "This can cause issues with colorspace transformations." % (
-                attr_names))
-    return None
+#: The pairs `convert_colour` has a one-pass route for. Anything else goes
+#: through RGB in two, which is what this module already did for them.
+_CSPACE_DIRECT = frozenset([
+    (CSPACE_RGB, CSPACE_BGR), (CSPACE_RGB, CSPACE_GRAY),
+    (CSPACE_RGB, CSPACE_YCrCb), (CSPACE_RGB, CSPACE_HSV),
+    (CSPACE_RGB, CSPACE_HLS), (CSPACE_RGB, CSPACE_Lab),
+    (CSPACE_RGB, CSPACE_Luv), (CSPACE_RGB, CSPACE_YUV),
+    (CSPACE_RGB, CSPACE_CIE),
+    (CSPACE_BGR, CSPACE_RGB), (CSPACE_BGR, CSPACE_GRAY),
+    (CSPACE_BGR, CSPACE_YCrCb), (CSPACE_BGR, CSPACE_HSV),
+    (CSPACE_BGR, CSPACE_HLS), (CSPACE_BGR, CSPACE_Lab),
+    (CSPACE_BGR, CSPACE_Luv), (CSPACE_BGR, CSPACE_YUV),
+    (CSPACE_BGR, CSPACE_CIE),
+    (CSPACE_YCrCb, CSPACE_RGB), (CSPACE_YCrCb, CSPACE_BGR),
+    (CSPACE_HSV, CSPACE_RGB), (CSPACE_HSV, CSPACE_BGR),
+    (CSPACE_HLS, CSPACE_RGB), (CSPACE_HLS, CSPACE_BGR),
+    (CSPACE_Lab, CSPACE_RGB), (CSPACE_Lab, CSPACE_BGR),
+    (CSPACE_Luv, CSPACE_RGB), (CSPACE_Luv, CSPACE_BGR),
+    (CSPACE_YUV, CSPACE_RGB), (CSPACE_YUV, CSPACE_BGR),
+    (CSPACE_CIE, CSPACE_RGB), (CSPACE_CIE, CSPACE_BGR),
+])
 
-
-_CSPACE_OPENCV_CONV_VARS = {
-    # RGB
-    (CSPACE_RGB, CSPACE_BGR): cv2.COLOR_RGB2BGR,
-    (CSPACE_RGB, CSPACE_GRAY): cv2.COLOR_RGB2GRAY,
-    (CSPACE_RGB, CSPACE_YCrCb): _get_opencv_attr(["COLOR_RGB2YCR_CB"]),
-    (CSPACE_RGB, CSPACE_HSV): cv2.COLOR_RGB2HSV,
-    (CSPACE_RGB, CSPACE_HLS): cv2.COLOR_RGB2HLS,
-    (CSPACE_RGB, CSPACE_Lab): _get_opencv_attr(["COLOR_RGB2LAB",
-                                                "COLOR_RGB2Lab"]),
-    (CSPACE_RGB, CSPACE_Luv): cv2.COLOR_RGB2LUV,
-    (CSPACE_RGB, CSPACE_YUV): cv2.COLOR_RGB2YUV,
-    (CSPACE_RGB, CSPACE_CIE): cv2.COLOR_RGB2XYZ,
-    # BGR
-    (CSPACE_BGR, CSPACE_RGB): cv2.COLOR_BGR2RGB,
-    (CSPACE_BGR, CSPACE_GRAY): cv2.COLOR_BGR2GRAY,
-    (CSPACE_BGR, CSPACE_YCrCb): _get_opencv_attr(["COLOR_BGR2YCR_CB"]),
-    (CSPACE_BGR, CSPACE_HSV): cv2.COLOR_BGR2HSV,
-    (CSPACE_BGR, CSPACE_HLS): cv2.COLOR_BGR2HLS,
-    (CSPACE_BGR, CSPACE_Lab): _get_opencv_attr(["COLOR_BGR2LAB",
-                                                "COLOR_BGR2Lab"]),
-    (CSPACE_BGR, CSPACE_Luv): cv2.COLOR_BGR2LUV,
-    (CSPACE_BGR, CSPACE_YUV): cv2.COLOR_BGR2YUV,
-    (CSPACE_BGR, CSPACE_CIE): cv2.COLOR_BGR2XYZ,
-    # GRAY
-    # YCrCb
-    (CSPACE_YCrCb, CSPACE_RGB): _get_opencv_attr(["COLOR_YCrCb2RGB",
-                                                  "COLOR_YCR_CB2RGB"]),
-    (CSPACE_YCrCb, CSPACE_BGR): _get_opencv_attr(["COLOR_YCrCb2BGR",
-                                                  "COLOR_YCR_CB2BGR"]),
-    # HSV
-    (CSPACE_HSV, CSPACE_RGB): cv2.COLOR_HSV2RGB,
-    (CSPACE_HSV, CSPACE_BGR): cv2.COLOR_HSV2BGR,
-    # HLS
-    (CSPACE_HLS, CSPACE_RGB): cv2.COLOR_HLS2RGB,
-    (CSPACE_HLS, CSPACE_BGR): cv2.COLOR_HLS2BGR,
-    # Lab
-    (CSPACE_Lab, CSPACE_RGB): _get_opencv_attr(["COLOR_Lab2RGB",
-                                                "COLOR_LAB2RGB"]),
-    (CSPACE_Lab, CSPACE_BGR): _get_opencv_attr(["COLOR_Lab2BGR",
-                                                "COLOR_LAB2BGR"]),
-    # Luv
-    (CSPACE_Luv, CSPACE_RGB): _get_opencv_attr(["COLOR_Luv2RGB",
-                                                "COLOR_LUV2RGB"]),
-    (CSPACE_Luv, CSPACE_BGR): _get_opencv_attr(["COLOR_Luv2BGR",
-                                                "COLOR_LUV2BGR"]),
-    # YUV
-    (CSPACE_YUV, CSPACE_RGB): cv2.COLOR_YUV2RGB,
-    (CSPACE_YUV, CSPACE_BGR): cv2.COLOR_YUV2BGR,
-    # CIE
-    (CSPACE_CIE, CSPACE_RGB): cv2.COLOR_XYZ2RGB,
-    (CSPACE_CIE, CSPACE_BGR): cv2.COLOR_XYZ2BGR,
-}
 
 # This defines which colorspace pairs will be converted in-place in
 # change_colorspace_(). Currently, all colorspaces seem to work fine with
@@ -284,21 +249,13 @@ def change_colorspace_(image, to_colorspace, from_colorspace=CSPACE_RGB):
         (CSPACE_RGB, to_colorspace)
     ]
 
-    image = _normalize_cv2_input_arr_(image)
+    image = _normalize_input_arr_(image)
     image_aug = image
-    if from_to_direct in _CSPACE_OPENCV_CONV_VARS:
-        from2to_var = _CSPACE_OPENCV_CONV_VARS[from_to_direct]
-        dst = _get_dst(image_aug, from_to_direct)
-        image_aug = cv2.cvtColor(image_aug, from2to_var, dst=dst)
+    if from_to_direct in _CSPACE_DIRECT:
+        image_aug = convert_colour(image_aug, from_colorspace, to_colorspace)
     else:
-        from2rgb_var = _CSPACE_OPENCV_CONV_VARS[from_to_indirect[0]]
-        rgb2to_var = _CSPACE_OPENCV_CONV_VARS[from_to_indirect[1]]
-
-        dst1 = _get_dst(image_aug, from_to_indirect[0])
-        dst2 = _get_dst(image_aug, from_to_indirect[1])
-
-        image_aug = cv2.cvtColor(image_aug, from2rgb_var, dst=dst1)
-        image_aug = cv2.cvtColor(image_aug, rgb2to_var, dst=dst2)
+        image_aug = convert_colour(image_aug, from_colorspace, CSPACE_RGB)
+        image_aug = convert_colour(image_aug, CSPACE_RGB, to_colorspace)
 
     assert image_aug.dtype.name == "uint8"
 
@@ -2816,42 +2773,6 @@ class ChangeColorspace(meta.Augmenter):
     Lab = CSPACE_Lab
     Luv = CSPACE_Luv
     COLORSPACES = {RGB, BGR, GRAY, CIE, YCrCb, HSV, HLS, Lab, Luv}
-    # TODO access cv2 COLOR_ variables directly instead of indirectly via
-    #      dictionary mapping
-    CV_VARS = {
-        # RGB
-        "RGB2BGR": cv2.COLOR_RGB2BGR,
-        "RGB2GRAY": cv2.COLOR_RGB2GRAY,
-        "RGB2CIE": cv2.COLOR_RGB2XYZ,
-        "RGB2YCrCb": cv2.COLOR_RGB2YCR_CB,
-        "RGB2HSV": cv2.COLOR_RGB2HSV,
-        "RGB2HLS": cv2.COLOR_RGB2HLS,
-        "RGB2Lab": cv2.COLOR_RGB2LAB,
-        "RGB2Luv": cv2.COLOR_RGB2LUV,
-        # BGR
-        "BGR2RGB": cv2.COLOR_BGR2RGB,
-        "BGR2GRAY": cv2.COLOR_BGR2GRAY,
-        "BGR2CIE": cv2.COLOR_BGR2XYZ,
-        "BGR2YCrCb": cv2.COLOR_BGR2YCR_CB,
-        "BGR2HSV": cv2.COLOR_BGR2HSV,
-        "BGR2HLS": cv2.COLOR_BGR2HLS,
-        "BGR2Lab": cv2.COLOR_BGR2LAB,
-        "BGR2Luv": cv2.COLOR_BGR2LUV,
-        # HSV
-        "HSV2RGB": cv2.COLOR_HSV2RGB,
-        "HSV2BGR": cv2.COLOR_HSV2BGR,
-        # HLS
-        "HLS2RGB": cv2.COLOR_HLS2RGB,
-        "HLS2BGR": cv2.COLOR_HLS2BGR,
-        # Lab
-        "Lab2RGB": (
-            cv2.COLOR_Lab2RGB
-            if hasattr(cv2, "COLOR_Lab2RGB") else cv2.COLOR_LAB2RGB),
-        "Lab2BGR": (
-            cv2.COLOR_Lab2BGR
-            if hasattr(cv2, "COLOR_Lab2BGR") else cv2.COLOR_LAB2BGR)
-    }
-
     def __init__(self, to_colorspace, from_colorspace=CSPACE_RGB, alpha=1.0,
                  seed=None, name=None,
                  random_state="deprecated", deterministic="deprecated"):
@@ -3498,26 +3419,13 @@ def quantize_kmeans(arr, nb_clusters, nb_max_iter=10, eps=1.0):
     nb_channels = 1 if arr.ndim == 2 else arr.shape[-1]
     pixel_vectors = arr.reshape((-1, nb_channels)).astype(np.float32)
 
-    criteria = (cv2.TERM_CRITERIA_MAX_ITER + cv2.TERM_CRITERIA_EPS,
-                nb_max_iter, eps)
-    attempts = 1
-
-    # We want our quantization function to be deterministic (so that the
-    # augmenter using it can also be executed deterministically). Hence we
-    # set the RGN seed here.
-    # This is fairly ugly, but in cv2 there seems to be no other way to
-    # achieve determinism. Using cv2.KMEANS_PP_CENTERS does not help, as it
-    # is non-deterministic (tested). In C++ the function has an rgn argument,
-    # but not in python. In python there also seems to be no way to read out
-    # cv2's RNG state, so we can't set it back after executing this function.
-    # TODO this is quite hacky
-    cv2.setRNGSeed(1)
-    _compactness, labels, centers = cv2.kmeans(
-        pixel_vectors, nb_clusters, None, criteria, attempts,
-        cv2.KMEANS_RANDOM_CENTERS)
-    # TODO replace by sample_seed function
-    # cv2 seems to be able to handle SEED_MAX_VALUE (tested) but not floats
-    cv2.setRNGSeed(iarandom.get_global_rng().generate_seed_())
+    # The quantization has to be deterministic, so that the augmenter using it
+    # can be too. `kmeans` takes the seed as an argument, so the global-state
+    # dance this used to need -- set a seed, run, set another one back -- is
+    # one keyword.
+    _compactness, labels, centers = _kmeans(
+        pixel_vectors, nb_clusters, seed=1, max_iterations=nb_max_iter,
+        epsilon=eps)
 
     # Convert back to uint8 (or whatever the image dtype was) and to input
     # image shape

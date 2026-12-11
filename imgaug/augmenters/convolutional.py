@@ -17,11 +17,13 @@ from __future__ import print_function, division, absolute_import
 import itertools
 
 import numpy as np
-import cv2
+# VIAME: `filter_2d` is a correlation, not a convolution, and keeps the
+# input's dtype -- which is the property the comment below relies on.
+from viame.image_kernels import filter_2d
 import six.moves as sm
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from .. import parameters as iap
 from .. import dtypes as iadt
@@ -218,10 +220,9 @@ class Convolve(meta.Augmenter):
                 if matrices[channel] is not None:
                     # ndimage.convolve caused problems here cv2.filter2D()
                     # always returns same output dtype as input dtype
-                    image_aug[..., channel] = cv2.filter2D(
-                        _normalize_cv2_input_arr_(image_aug[..., channel]),
-                        -1,
-                        matrices[channel]
+                    image_aug[..., channel] = filter_2d(
+                        _normalize_input_arr_(image_aug[..., channel]),
+                        np.asarray(matrices[channel], dtype=np.float64)
                     )
 
             if input_dtype.name == "bool":

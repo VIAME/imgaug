@@ -12,9 +12,11 @@ Added in 0.4.0.
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
-import cv2
+# VIAME: image work goes through VIAME's own kernels.
+from viame.image_kernels import (canny, filter_2d, laplacian,
+                                 mean_shift_blur, median_blur)
 
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from . import color as colorlib
 from .. import dtypes as iadt
@@ -128,10 +130,11 @@ def stylize_cartoon(image, blur_ksize=3, segmentation_size=1.0,
     if segmentation_size <= 0:
         image_seg = image
     else:
-        cv2.pyrMeanShiftFiltering(_normalize_cv2_input_arr_(image),
-                                  sp=spatial_window_radius,
-                                  sr=color_window_radius,
-                                  dst=image_seg)
+        # One level; see the same call in `blur.py`.
+        image_seg[...] = mean_shift_blur(
+            _normalize_input_arr_(image),
+            spatial_window_radius,
+            color_window_radius)
 
     if is_small_image:
         edges_raw = _find_edges_canny(image_seg,
@@ -166,7 +169,7 @@ def _find_edges_canny(image, edge_multiplier, from_colorspace):
                                              from_colorspace=from_colorspace)
     image_gray = image_gray[..., 0]
     thresh = min(int(200 * (1/edge_multiplier)), 254)
-    edges = cv2.Canny(_normalize_cv2_input_arr_(image_gray), thresh, thresh)
+    edges = canny(_normalize_input_arr_(image_gray), thresh, thresh)
     return edges
 
 
@@ -176,8 +179,11 @@ def _find_edges_laplacian(image, edge_multiplier, from_colorspace):
                                              to_colorspace=colorlib.CSPACE_GRAY,
                                              from_colorspace=from_colorspace)
     image_gray = image_gray[..., 0]
-    edges_f = cv2.Laplacian(_normalize_cv2_input_arr_(image_gray / 255.0),
-                            cv2.CV_64F)
+    # float32 rather than float64: the result is squared, clipped to a
+    # percentile and rescaled to bytes two lines down, so the extra digits
+    # never reach the output.
+    edges_f = laplacian(
+        np.ascontiguousarray(image_gray / 255.0, dtype=np.float32))
     edges_f = np.abs(edges_f)
     edges_f = edges_f ** 2
     vmax = np.percentile(edges_f, min(int(90 * (1/edge_multiplier)), 99))
@@ -195,7 +201,7 @@ def _blur_median(image, ksize):
         ksize += 1
     if ksize <= 1:
         return image
-    return cv2.medianBlur(_normalize_cv2_input_arr_(image), ksize)
+    return median_blur(_normalize_input_arr_(image), ksize)
 
 
 # Added in 0.4.0.
@@ -209,7 +215,9 @@ def _threshold(image, thresh):
 # Added in 0.4.0.
 def _suppress_edge_blobs(edges, size, thresh, inverse):
     kernel = np.ones((size, size), dtype=np.float32)
-    counts = cv2.filter2D(_normalize_cv2_input_arr_(edges / 255.0), -1, kernel)
+    counts = filter_2d(
+        np.ascontiguousarray(edges / 255.0, dtype=np.float32),
+        np.asarray(kernel, dtype=np.float64))
 
     if inverse:
         mask = (counts < thresh)

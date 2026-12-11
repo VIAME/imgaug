@@ -15,11 +15,13 @@ from __future__ import print_function, division, absolute_import
 from abc import ABCMeta, abstractmethod
 
 import numpy as np
-import cv2
+# VIAME: `canny` handles a colour image by taking the strongest plane at
+# each pixel, and returns one plane.
+from viame.image_kernels import canny
 import six
 
 import imgaug as ia
-from imgaug.imgaug import _normalize_cv2_input_arr_
+from imgaug.imgaug import _normalize_input_arr_
 from . import meta
 from . import blend
 from .. import parameters as iap
@@ -449,12 +451,12 @@ class Canny(meta.Augmenter):
 
             has_zero_sized_axes = (0 in image.shape[0:2])
             if alpha > 0 and sobel > 1 and not has_zero_sized_axes:
-                image_canny = cv2.Canny(
-                    _normalize_cv2_input_arr_(image[:, :, 0:3]),
-                    threshold1=hthreshs[0],
-                    threshold2=hthreshs[1],
-                    apertureSize=sobel,
-                    L2gradient=True)
+                image_canny = canny(
+                    _normalize_input_arr_(image[:, :, 0:3]),
+                    float(hthreshs[0]),
+                    float(hthreshs[1]),
+                    int(sobel),
+                    True)
                 image_canny = (image_canny > 0)
 
                 # canny returns a boolean (H,W) image, so we change it to
